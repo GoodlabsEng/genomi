@@ -370,6 +370,24 @@ def _records_at(connection: sqlite3.Connection, canonical: str, position: int, *
     return list(records.values())
 
 
+def _reference_span_issue(record: dict, target: dict, source_format: str) -> str | None:
+    """Return why this reference-only line cannot describe the target position."""
+    if target["pos"] > record["pos"]:
+        if source_format != "gvcf":
+            return "plain_vcf_reference_projection_unsupported"
+        sample = record.get("sample", {})
+        if (record.get("alts") not in (["<NON_REF>"], ["<*>"])
+                or sample.get("LAA") not in (None, "", ".", "1")):
+            return "unsupported_source_reference_span"
+        length = sample.get("LEN")
+        if length not in (None, "", "."):
+            if not isinstance(length, str) or not re.fullmatch(r"[0-9]{1,10}", length) or int(length) < 1:
+                return "invalid_source_reference_length"
+            if target["pos"] >= record["pos"] + int(length):
+                return "outside_source_reference_span"
+    return None
+
+
 def _reference_status(records: list[dict], assessment: dict, target: dict, *,
                       canonical: str, source_format: str, fasta) -> tuple[str, str | None]:
     if len(target["ref"]) != 1 or len(target["alt"]) != 1:
@@ -385,19 +403,9 @@ def _reference_status(records: list[dict], assessment: dict, target: dict, *,
         return "unavailable", reasons[0] if reasons else "source_quality_insufficient"
     # All-reference GT supports the validated first REF base in either format.
     # Interior projection requires a genuine gVCF reference-confidence row.
-    if target["pos"] > record["pos"]:
-        if source_format != "gvcf":
-            return "unavailable", "plain_vcf_reference_projection_unsupported"
-        sample = record.get("sample", {})
-        if (record.get("alts") not in (["<NON_REF>"], ["<*>"])
-                or sample.get("LAA") not in (None, "", ".", "1")):
-            return "unavailable", "unsupported_source_reference_span"
-        length = sample.get("LEN")
-        if length not in (None, "", "."):
-            if not isinstance(length, str) or not re.fullmatch(r"[0-9]{1,10}", length) or int(length) < 1:
-                return "unavailable", "invalid_source_reference_length"
-            if target["pos"] >= record["pos"] + int(length):
-                return "unavailable", "outside_source_reference_span"
+    issue = _reference_span_issue(record, target, source_format)
+    if issue is not None:
+        return "unavailable", issue
     try:
         target_ref = fasta.fetch(canonical, target["pos"] - 1, target["pos"]).upper()
         source_ref = fasta.fetch(canonical, record["pos"] - 1,
@@ -407,6 +415,28 @@ def _reference_status(records: list[dict], assessment: dict, target: dict, *,
     if target_ref != target["ref"] or source_ref != record["ref"].upper():
         return "unavailable", "reference_sequence_mismatch"
     return "reference_confirmed", None
+
+
+def _reference_call_at_target(records: list[dict], assessment: dict, target: dict, *,
+                              canonical: str, source_format: str, fasta) -> dict:
+    """Describe the target's reference call, keeping the original block anchor separate."""
+    if assessment.get("status") != "called":
+        return assessment
+    record = records[0]
+    tokens = re.split(r"[/|]", str(record.get("genotype") or "."))
+    if (len(records) == 1 and len(target["ref"]) == len(target["alt"]) == 1
+            and all(token == "0" for token in tokens)
+            and _reference_span_issue(record, target, source_format) is None):
+        try:
+            base = fasta.fetch(canonical, target["pos"] - 1, target["pos"]).upper()
+        except (OSError, ValueError, KeyError):
+            base = ""
+        if base in ("A", "C", "G", "T"):
+            return {**assessment, "alleles": [base] * len(assessment["alleles"])}
+    if all(record["pos"] == target["pos"] for record in records):
+        return assessment
+    kept = {key: value for key, value in assessment.items() if key not in ("alleles", "ploidy", "zygosity")}
+    return {**kept, "status": "unresolved", "reason": "reference_line_does_not_describe_target"}
 
 
 def _site_projection(records: list[dict], target: dict) -> dict | None:
@@ -616,6 +646,9 @@ def _resolve_target(connection: sqlite3.Connection, target: dict, hits: list[dic
             )
             result.update(status=status, reference_reason=reason,
                           target_dosage=0 if status == "reference_confirmed" else None)
+            result["call_assessment"] = _reference_call_at_target(
+                records, assessment, target, canonical=canonical, source_format=source_format, fasta=fasta,
+            )
             return result
         # A complete simple source genotype can report another ALT at this site.
         # Projection of an MNV or indel cannot supply target dosage or absence.

@@ -143,14 +143,39 @@ def vcf_absent():
     return status(resolve([target(400)])['results'][0], 'not_observed', False, None, 'unresolved')
 run('plain_VCF_absence_inconclusive', vcf_absent)
 
-def block(name, sample='0/0:30:99:30', alt='<NON_REF>', fmt='GT:DP:GQ:MIN_DP', extra=()):
-    return fixture(name, [source_row(300, alt=alt, fmt=fmt, sample=sample, info='END=310'), *extra], provider='gvcf')[0]
+def block(name, sample='0/0:30:99:30', alt='<NON_REF>', fmt='GT:DP:GQ:MIN_DP', extra=(), reference_overrides=()):
+    return fixture(name, [source_row(300, alt=alt, fmt=fmt, sample=sample, info='END=310'), *extra], provider='gvcf', reference_overrides=reference_overrides)[0]
 run('gVCF_valid_reference', lambda : status(block('block')([target(305)])['results'][0], 'reference_confirmed', False, 0, 'called'))
 run('gVCF_low_MIN_DP', lambda : status(block('block_low', sample='0/0:30:99:3')([target(305)])['results'][0], 'unavailable', False, None, 'called'))
 run('gVCF_missing_MIN_DP', lambda : status(block('block_missing', sample='0/0:30:99', fmt='GT:DP:GQ')([target(305)])['results'][0], 'unavailable', False, None, 'called'))
-run('gVCF_invalid_LEN_span', lambda : status(block('block_len', sample='0/0:30:99:30:2', fmt='GT:DP:GQ:MIN_DP:LEN')([target(305)])['results'][0], 'unavailable', False, None, 'called'))
-run('gVCF_structural_END_is_not_confidence', lambda : status(block('block_structural', alt='<DEL>')([target(305)])['results'][0], 'unavailable', False, None, 'called'))
+run('gVCF_invalid_LEN_span', lambda : status(block('block_len', sample='0/0:30:99:30:2', fmt='GT:DP:GQ:MIN_DP:LEN')([target(305)])['results'][0], 'unavailable', False, None, 'unresolved'))
+run('gVCF_structural_END_is_not_confidence', lambda : status(block('block_structural', alt='<DEL>')([target(305)])['results'][0], 'unavailable', False, None, 'unresolved'))
 run('gVCF_overlapping_reference_rows', lambda : status(block('block_overlap', extra=[source_row(305, alt='<NON_REF>', fmt='GT:DP:GQ:MIN_DP', sample='0/0:30:99:30', info='END=310')])([target(305)])['results'][0], 'unavailable', False, None, 'unresolved'))
+
+def interior_letters(name, sample, expected_status, expected_alleles):
+    resolve = block(name, sample=sample, reference_overrides=[(305, 'G')])
+    row = resolve([target(305, ref='G', alt='T')])['results'][0]
+    status(row, expected_status, False, 0 if expected_status == 'reference_confirmed' else None, 'called')
+    assert row['call_assessment']['alleles'] == expected_alleles, row
+    assert row['source_records'][0]['pos'] == 300 and row['source_records'][0]['ref'] == 'A', row
+    return row['call_assessment']['alleles']
+run('gVCF_interior_reference_letters', lambda: interior_letters('interior_letters', '0/0:30:99:30', 'reference_confirmed', ['G', 'G']))
+run('gVCF_interior_low_confidence_letters', lambda: interior_letters('interior_low', '0/0:30:99:3', 'unavailable', ['G', 'G']))
+run('gVCF_interior_haploid_letters', lambda: interior_letters('interior_haploid', '0:30:99:30', 'reference_confirmed', ['G']))
+
+def block_start_letters():
+    row = block('start_letters', reference_overrides=[(305, 'G')])([target(300)])['results'][0]
+    assert row['call_assessment']['alleles'] == ['A', 'A'], row
+    return status(row, 'reference_confirmed', False, 0, 'called')
+run('gVCF_block_start_letters', block_start_letters)
+
+def plain_reference_interior():
+    resolve, *_ = fixture('plain_reference_interior', [source_row(300, ref='AAAAAA', alt='.', gt='0/0')])
+    row = resolve([target(305)])['results'][0]
+    assert 'alleles' not in row['call_assessment'], row
+    assert row['call_assessment']['reason'] == 'reference_line_does_not_describe_target', row
+    return status(row, 'unavailable', False, None, 'unresolved')
+run('plain_VCF_reference_interior_has_no_call', plain_reference_interior)
 
 def arr(name, array, expected, assessment, exact=False, dosage=None):
     (resolve, *_) = fixture(name, [], provider='23andme', array=array)
@@ -253,7 +278,7 @@ def multi_ref_qualified_anchor():
                 100, ref='GAT', alt=alt, fmt='GT:DP:GQ:MIN_DP', sample='0/0:30:99:30',
             )], provider=provider)
             row = resolve([target(100, ref='G', alt='C')])['results'][0]
-            assert row['call_assessment']['alleles'] == ['GAT', 'GAT'], row
+            assert row['call_assessment']['alleles'] == ['G', 'G'], row
             assert row['source_records'][0]['ref'] == 'GAT', row
             assert row['source_records'][0]['genotype'] == '0/0', row
             status(row, 'reference_confirmed', False, 0, 'called')
@@ -261,7 +286,7 @@ def multi_ref_qualified_anchor():
             reason = ('plain_vcf_reference_projection_unsupported' if provider == 'vcf'
                       else 'unsupported_source_reference_span')
             assert interior['reference_reason'] == reason, interior
-            status(interior, 'unavailable', False, None, 'called')
+            status(interior, 'unavailable', False, None, 'unresolved')
             indel = resolve([target(100, ref='G', alt='GT')])['results'][0]
             assert indel['reference_reason'] == 'unsupported_reference_projection', indel
             status(indel, 'unavailable', False, None, 'called')

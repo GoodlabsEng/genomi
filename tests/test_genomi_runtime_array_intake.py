@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import os
 import tempfile
@@ -11,6 +12,7 @@ from genomi.operations import call_operation
 from genomi.operations.registry.errors import OperationError
 from genomi.active_genome_index.active_genome_index import SCHEMA_VERSION, active_genome_index_readiness
 from genomi.active_genome_index.export import export_variants
+from genomi.active_genome_index.source_intake.arrays import _iter_ancestrydna_rows
 from genomi.runtime.sqlite_support import connect_sqlite
 
 from tests.support.active_genome_index.contract_fixtures import ActiveGenomeIndexContractFixtureMixin
@@ -259,7 +261,8 @@ class GenomiRuntimeArrayIntakeTests(ActiveGenomeIndexContractFixtureMixin, Genom
                     "#Genetic data is reported using human reference build 37.1 coordinates.\n"
                     "rsid\tchromosome\tposition\tallele1\tallele2\n"
                     "rs3131972\t1\t752721\tA\tG\n"
-                    "rs999\t2\t200\t0\t0\n",
+                    "rs999\t2\t200\t0\t0\n"
+                    "rs2032651\t24\t2888924\tA\tA\n",
                     encoding="utf-8",
                 )
 
@@ -284,8 +287,42 @@ class GenomiRuntimeArrayIntakeTests(ActiveGenomeIndexContractFixtureMixin, Genom
                 self.assertEqual(match["record_kind"], "array_call")
                 self.assertEqual(match["observed_alleles"], ["A", "G"])
                 self.assertEqual(_hidden_path_leaks(lookup, raw), [])
+
+                y_lookup = call_operation("variant.resolve", {"rsid": "rs2032651"})
+                y_match = y_lookup["sample_context"]["matches"][0]
+                self.assertEqual((y_match["chrom"], y_match["genotype"]), ("Y", "A"))
             finally:
                 os.chdir(previous)
+
+    def test_ancestrydna_rows_name_sex_chromosomes_and_write_one_copy_calls_once(self) -> None:
+        def ancestrydna_text(*, x_calls: list[str], y_calls: list[str]) -> str:
+            rows = ["rsid\tchromosome\tposition\tallele1\tallele2", "rs1\t1\t100\tA\tA"]
+            rows += [f"rsx{index}\t23\t{3_000_000 + index}\t{call[0]}\t{call[1]}" for index, call in enumerate(x_calls)]
+            rows += [f"rsy{index}\t24\t{3_000_000 + index}\t{call[0]}\t{call[1]}" for index, call in enumerate(y_calls)]
+            rows += ["rspar\t25\t200000\tC\tC", "rsmt\t26\t16524\tG\tG", "rsmtnc\t26\t16525\t0\t0"]
+            return "#AncestryDNA raw data download\n" + "\n".join(rows) + "\n"
+
+        def calls_by_rsid(text: str) -> dict[str, tuple[str, str]]:
+            return {row["rsid"]: (row["chrom"], row["genotype"]) for row in _iter_ancestrydna_rows(io.StringIO(text))}
+
+        one_x = calls_by_rsid(ancestrydna_text(x_calls=["CC"] * 40, y_calls=["AA"] * 9 + ["00"]))
+        self.assertEqual(one_x["rsx0"], ("X", "C"))
+        self.assertEqual(one_x["rsy0"], ("Y", "A"))
+        self.assertEqual(one_x["rsy9"], ("Y", "00"))
+        self.assertEqual(one_x["rspar"], ("X", "CC"))  # Pseudoautosomal: two copies in everyone.
+        self.assertEqual((one_x["rsmt"], one_x["rsmtnc"]), (("MT", "G"), ("MT", "00")))
+        self.assertEqual(one_x["rs1"], ("1", "AA"))
+
+        cases = {
+            "two X: heterozygous X calls": ancestrydna_text(x_calls=["CC"] * 30 + ["CT"] * 10, y_calls=["00"] * 10),
+            "no called Y, so not shown to have one X": ancestrydna_text(x_calls=["CC"] * 40, y_calls=["00"] * 10),
+            "a called Y but too many heterozygous X calls": ancestrydna_text(x_calls=["CC"] * 30 + ["CT"] * 10, y_calls=["AA"] * 10),
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                calls = calls_by_rsid(text)
+                self.assertEqual(calls["rsx0"], ("X", "CC"))
+                self.assertEqual(calls["rsmt"], ("MT", "G"))
 
     def test_active_genome_index_parse_accepts_ancestrydna_zip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

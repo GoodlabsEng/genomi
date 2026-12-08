@@ -45,7 +45,8 @@ MIN_GENOTYPE_QUALITY = 20
 GENOTYPE_PATTERN = re.compile(r"(?:[0-9]+|\.)(?:[/|](?:[0-9]+|\.))*\Z")
 SEQUENCE_PATTERN = re.compile(r"[ACGTN]+\Z")
 CALLED_SEQUENCE_PATTERN = re.compile(r"[ACGT]+\Z")
-ARRAY_FORMATS = frozenset({"23andme"})
+# Consumer arrays whose calls are plus-strand SNP genotypes resolved by the array-call model.
+ARRAY_FORMATS = frozenset({"23andme", "ancestrydna"})
 
 
 class AlleleResolutionUnavailable(ValueError):

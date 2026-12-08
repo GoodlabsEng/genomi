@@ -79,7 +79,43 @@ def _iter_23andme_rows(handle: TextIO) -> Iterator[JsonObject]:
         }
 
 
+# AncestryDNA numbers the sex and mitochondrial chromosomes. Code 23 is X outside the
+# pseudoautosomal regions, 24 is Y, 25 is the pseudoautosomal regions (reported at X
+# positions, two copies in everyone) and 26 is MT.
+_ANCESTRYDNA_SINGLE_X_CODE = "23"
+_ANCESTRYDNA_Y_CODE = "24"
+_ANCESTRYDNA_PSEUDOAUTOSOMAL_CODE = "25"
+_ANCESTRYDNA_MT_CODE = "26"
+_ANCESTRYDNA_CHROMOSOME_NAMES = {
+    _ANCESTRYDNA_SINGLE_X_CODE: "X",
+    _ANCESTRYDNA_Y_CODE: "Y",
+    _ANCESTRYDNA_PSEUDOAUTOSOMAL_CODE: "X",
+    _ANCESTRYDNA_MT_CODE: "MT",
+}
+# The snps library's sex-determination thresholds (apriha/snps, SNPsData.determine_sex): more
+# than 3% heterozygous X calls means two X chromosomes; more than 30% called Y probes means a Y.
+_MAX_HETEROZYGOUS_X_CALL_FRACTION_FOR_ONE_X = 0.03
+_MIN_CALLED_Y_PROBE_FRACTION_FOR_A_Y = 0.3
+
+
+def _one_copy_call(row: JsonObject) -> JsonObject:
+    """AncestryDNA repeats a one-copy call in both allele columns; Genomi counts copies by letters."""
+    genotype = row["genotype"]
+    is_repeated_call = (len(genotype) == 2 and genotype[0] == genotype[1]
+                        and classify_array_genotype(genotype).status == "called")
+    return {**row, "genotype": genotype[0]} if is_repeated_call else row
+
+
 def _iter_ancestrydna_rows(handle: TextIO) -> Iterator[JsonObject]:
+    """Rows with named chromosomes and one-copy calls written once, as 23andMe writes them.
+
+    Y and MT always have one copy. X outside the pseudoautosomal regions has one copy only in
+    a person with one X, which the export does not state, so those rows wait until the whole
+    file shows it: almost no heterozygous X calls and a called Y, as the snps library decides.
+    """
+    single_x_rows: list[JsonObject] = []
+    called_x_count = heterozygous_x_count = 0
+    y_probe_count = called_y_count = 0
     for line in handle:
         text = line.strip()
         if not text or text.startswith("#"):
@@ -94,13 +130,36 @@ def _iter_ancestrydna_rows(handle: TextIO) -> Iterator[JsonObject]:
             pos = int(pos_text)
         except ValueError:
             continue
+        code = chrom.strip()
         genotype = f"{allele1.strip()}{allele2.strip()}".upper()
-        yield {
+        row = {
             "rsid": rsid.strip(),
-            "chrom": _clean_array_chrom(chrom),
+            "chrom": _clean_array_chrom(_ANCESTRYDNA_CHROMOSOME_NAMES.get(code, code)),
             "pos": pos,
             "genotype": genotype,
         }
+        is_called = classify_array_genotype(genotype).status == "called"
+        if code == _ANCESTRYDNA_SINGLE_X_CODE:
+            single_x_rows.append(row)
+            called_x_count += is_called
+            heterozygous_x_count += is_called and len(set(genotype)) == 2
+        elif code == _ANCESTRYDNA_Y_CODE:
+            y_probe_count += 1
+            called_y_count += is_called
+            yield _one_copy_call(row)
+        elif code == _ANCESTRYDNA_MT_CODE:
+            yield _one_copy_call(row)
+        else:
+            yield row
+    has_one_x = (
+        called_x_count > 0 and y_probe_count > 0
+        and heterozygous_x_count / called_x_count <= _MAX_HETEROZYGOUS_X_CALL_FRACTION_FOR_ONE_X
+        and called_y_count / y_probe_count > _MIN_CALLED_Y_PROBE_FRACTION_FOR_A_Y
+    )
+    for row in single_x_rows:
+        # A heterozygous call in a one-X file is kept as written: it is a genotyping error
+        # with no single allele to choose.
+        yield _one_copy_call(row) if has_one_x else row
 
 
 # ---------------------------------------------------------------------------

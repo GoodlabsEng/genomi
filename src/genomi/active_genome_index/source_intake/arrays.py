@@ -96,6 +96,10 @@ _ANCESTRYDNA_CHROMOSOME_NAMES = {
 # than 3% heterozygous X calls means two X chromosomes; more than 30% called Y probes means a Y.
 _MAX_HETEROZYGOUS_X_CALL_FRACTION_FOR_ONE_X = 0.03
 _MIN_CALLED_Y_PROBE_FRACTION_FOR_A_Y = 0.3
+# Rows the reader marks as two different letters at a one-copy position. They keep their text
+# but are stored as no-calls; the count is recorded so callers can reconcile their own counts.
+ONE_COPY_DISCORDANT_CALL_ROW_FLAG = "is_one_copy_discordant_call"
+ONE_COPY_DISCORDANT_CALLS_METADATA_KEY = "array_one_copy_discordant_calls"
 
 
 def _one_copy_call(row: JsonObject) -> JsonObject:
@@ -112,6 +116,8 @@ def _iter_ancestrydna_rows(handle: TextIO) -> Iterator[JsonObject]:
     Y and MT always have one copy. X outside the pseudoautosomal regions has one copy only in
     a person with one X, which the export does not state, so those rows wait until the whole
     file shows it: almost no heterozygous X calls and a called Y, as the snps library decides.
+    In such a file a heterozygous X call is a genotyping error with no single allele to choose,
+    so it is flagged to be stored as a no-call.
     """
     single_x_rows: list[JsonObject] = []
     called_x_count = heterozygous_x_count = 0
@@ -157,9 +163,15 @@ def _iter_ancestrydna_rows(handle: TextIO) -> Iterator[JsonObject]:
         and called_y_count / y_probe_count > _MIN_CALLED_Y_PROBE_FRACTION_FOR_A_Y
     )
     for row in single_x_rows:
-        # A heterozygous call in a one-X file is kept as written: it is a genotyping error
-        # with no single allele to choose.
-        yield _one_copy_call(row) if has_one_x else row
+        genotype = row["genotype"]
+        is_heterozygous_call = (classify_array_genotype(genotype).status == "called"
+                                and len(set(genotype)) == 2)
+        if not has_one_x:
+            yield row
+        elif is_heterozygous_call:
+            yield {**row, ONE_COPY_DISCORDANT_CALL_ROW_FLAG: True}
+        else:
+            yield _one_copy_call(row)
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +397,7 @@ def _populate_consumer_array_records(
     supported_single_base = 0
     incomplete = 0
     unsupported = 0
+    one_copy_discordant = 0
     batch: list[tuple[Any, ...]] = []
     chrom_counts: Counter[str] = Counter()
     with _open_text_source(source_path, member_name=detection.member_name) as handle:
@@ -398,8 +411,12 @@ def _populate_consumer_array_records(
             if row["rsid"].lower().startswith("rs"):
                 rsid_count += 1
             classification = classify_array_genotype(genotype)
-            is_called = classification.status == "called"
-            if classification.snp_eligible:
+            is_one_copy_discordant = row.get(ONE_COPY_DISCORDANT_CALL_ROW_FLAG, False)
+            is_called = classification.status == "called" and not is_one_copy_discordant
+            if is_one_copy_discordant:
+                one_copy_discordant += 1
+                incomplete += 1
+            elif classification.snp_eligible:
                 supported_single_base += 1
             elif classification.status == "no_call":
                 incomplete += 1
@@ -427,6 +444,8 @@ def _populate_consumer_array_records(
     summary = {"total_rows": total, "supported_single_base_calls": supported_single_base,
                "incomplete_calls": incomplete, "unsupported_calls": unsupported}
     connection.execute("insert into metadata values('array_call_summary',?)", (json.dumps(summary, sort_keys=True),))
+    connection.execute("insert into metadata values(?,?)",
+                       (ONE_COPY_DISCORDANT_CALLS_METADATA_KEY, json.dumps(one_copy_discordant)))
     return (
         _array_record_stats(total=total, called=called, no_call=no_call, rsid_count=rsid_count),
         chrom_counts,

@@ -12,7 +12,11 @@ from genomi.operations import call_operation
 from genomi.operations.registry.errors import OperationError
 from genomi.active_genome_index.active_genome_index import SCHEMA_VERSION, active_genome_index_readiness
 from genomi.active_genome_index.export import export_variants
-from genomi.active_genome_index.source_intake.arrays import _iter_ancestrydna_rows
+from genomi.active_genome_index.source_intake.arrays import (
+    ONE_COPY_DISCORDANT_CALL_ROW_FLAG,
+    ONE_COPY_DISCORDANT_CALLS_METADATA_KEY,
+    _iter_ancestrydna_rows,
+)
 from genomi.runtime.sqlite_support import connect_sqlite
 
 from tests.support.active_genome_index.contract_fixtures import ActiveGenomeIndexContractFixtureMixin
@@ -262,7 +266,11 @@ class GenomiRuntimeArrayIntakeTests(ActiveGenomeIndexContractFixtureMixin, Genom
                     "rsid\tchromosome\tposition\tallele1\tallele2\n"
                     "rs3131972\t1\t752721\tA\tG\n"
                     "rs999\t2\t200\t0\t0\n"
-                    "rs2032651\t24\t2888924\tA\tA\n",
+                    "rs2032651\t24\t2888924\tA\tA\n"
+                    # One heterozygous call among 40 X calls (2.5%) with a called Y: the file shows
+                    # one X, so the heterozygous call is a genotyping error stored as a no-call.
+                    + "".join(f"rsx{index}\t23\t{3_000_000 + index}\tC\tC\n" for index in range(39))
+                    + "rsxhet\t23\t3000100\tC\tT\n",
                     encoding="utf-8",
                 )
 
@@ -291,6 +299,24 @@ class GenomiRuntimeArrayIntakeTests(ActiveGenomeIndexContractFixtureMixin, Genom
                 y_lookup = call_operation("variant.resolve", {"rsid": "rs2032651"})
                 y_match = y_lookup["sample_context"]["matches"][0]
                 self.assertEqual((y_match["chrom"], y_match["genotype"]), ("Y", "A"))
+
+                x_match = call_operation("variant.resolve", {"rsid": "rsx0"})["sample_context"]["matches"][0]
+                self.assertEqual((x_match["chrom"], x_match["genotype"]), ("X", "C"))
+                discordant_lookup = call_operation("variant.resolve", {"rsid": "rsxhet"})
+                self.assertEqual(discordant_lookup["sample_context"]["matches"], [])
+                with connect_sqlite(Path(parsed["outputs"]["agi_path"])) as connection:
+                    self.assertEqual([tuple(row) for row in connection.execute(
+                        "select genotype,record_kind,observed_alleles from records where rsid='rsxhet'"
+                    )], [("CT", "array_no_call", None)])
+                    metadata = dict(connection.execute(
+                        "select key,value from metadata where key in ('array_call_summary', ?)",
+                        (ONE_COPY_DISCORDANT_CALLS_METADATA_KEY,),
+                    ))
+                self.assertEqual(json.loads(metadata[ONE_COPY_DISCORDANT_CALLS_METADATA_KEY]), 1)
+                self.assertEqual(json.loads(metadata["array_call_summary"]), {
+                    "total_rows": 43, "supported_single_base_calls": 41,
+                    "incomplete_calls": 2, "unsupported_calls": 0,
+                })
             finally:
                 os.chdir(previous)
 
@@ -305,8 +331,14 @@ class GenomiRuntimeArrayIntakeTests(ActiveGenomeIndexContractFixtureMixin, Genom
         def calls_by_rsid(text: str) -> dict[str, tuple[str, str]]:
             return {row["rsid"]: (row["chrom"], row["genotype"]) for row in _iter_ancestrydna_rows(io.StringIO(text))}
 
-        one_x = calls_by_rsid(ancestrydna_text(x_calls=["CC"] * 40, y_calls=["AA"] * 9 + ["00"]))
+        one_x_rows = {row["rsid"]: row for row in _iter_ancestrydna_rows(io.StringIO(
+            ancestrydna_text(x_calls=["CC"] * 39 + ["CT"], y_calls=["AA"] * 9 + ["00"])))}
+        one_x = {rsid: (row["chrom"], row["genotype"]) for rsid, row in one_x_rows.items()}
         self.assertEqual(one_x["rsx0"], ("X", "C"))
+        # A heterozygous call in a one-X file keeps its text and is flagged to be stored as a no-call.
+        self.assertEqual(one_x["rsx39"], ("X", "CT"))
+        self.assertTrue(one_x_rows["rsx39"][ONE_COPY_DISCORDANT_CALL_ROW_FLAG])
+        self.assertNotIn(ONE_COPY_DISCORDANT_CALL_ROW_FLAG, one_x_rows["rsx0"])
         self.assertEqual(one_x["rsy0"], ("Y", "A"))
         self.assertEqual(one_x["rsy9"], ("Y", "00"))
         self.assertEqual(one_x["rspar"], ("X", "CC"))  # Pseudoautosomal: two copies in everyone.
@@ -323,6 +355,9 @@ class GenomiRuntimeArrayIntakeTests(ActiveGenomeIndexContractFixtureMixin, Genom
                 calls = calls_by_rsid(text)
                 self.assertEqual(calls["rsx0"], ("X", "CC"))
                 self.assertEqual(calls["rsmt"], ("MT", "G"))
+                flagged = [row for row in _iter_ancestrydna_rows(io.StringIO(text))
+                           if row.get(ONE_COPY_DISCORDANT_CALL_ROW_FLAG)]
+                self.assertEqual(flagged, [])
 
     def test_active_genome_index_parse_accepts_ancestrydna_zip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

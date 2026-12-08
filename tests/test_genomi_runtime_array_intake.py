@@ -267,10 +267,12 @@ class GenomiRuntimeArrayIntakeTests(ActiveGenomeIndexContractFixtureMixin, Genom
                     "rs3131972\t1\t752721\tA\tG\n"
                     "rs999\t2\t200\t0\t0\n"
                     "rs2032651\t24\t2888924\tA\tA\n"
-                    # One heterozygous call among 40 X calls (2.5%) with a called Y: the file shows
-                    # one X, so the heterozygous call is a genotyping error stored as a no-call.
-                    + "".join(f"rsx{index}\t23\t{3_000_000 + index}\tC\tC\n" for index in range(39))
-                    + "rsxhet\t23\t3000100\tC\tT\n",
+                    # Two heterozygous calls among 80 X calls (2.5%) with a called Y: the file shows one X,
+                    # so the heterozygous SNP call is a genotyping error stored as a no-call; the
+                    # heterozygous indel call stays unsupported.
+                    + "".join(f"rsx{index}\t23\t{3_000_000 + index}\tC\tC\n" for index in range(78))
+                    + "rsxhet\t23\t3000100\tC\tT\n"
+                    + "rsxindel\t23\t3000101\tI\tD\n",
                     encoding="utf-8",
                 )
 
@@ -314,8 +316,8 @@ class GenomiRuntimeArrayIntakeTests(ActiveGenomeIndexContractFixtureMixin, Genom
                     ))
                 self.assertEqual(json.loads(metadata[ONE_COPY_DISCORDANT_CALLS_METADATA_KEY]), 1)
                 self.assertEqual(json.loads(metadata["array_call_summary"]), {
-                    "total_rows": 43, "supported_single_base_calls": 41,
-                    "incomplete_calls": 2, "unsupported_calls": 0,
+                    "total_rows": 83, "supported_single_base_calls": 80,
+                    "incomplete_calls": 2, "unsupported_calls": 1,
                 })
             finally:
                 os.chdir(previous)
@@ -332,13 +334,16 @@ class GenomiRuntimeArrayIntakeTests(ActiveGenomeIndexContractFixtureMixin, Genom
             return {row["rsid"]: (row["chrom"], row["genotype"]) for row in _iter_ancestrydna_rows(io.StringIO(text))}
 
         one_x_rows = {row["rsid"]: row for row in _iter_ancestrydna_rows(io.StringIO(
-            ancestrydna_text(x_calls=["CC"] * 39 + ["CT"], y_calls=["AA"] * 9 + ["00"])))}
+            ancestrydna_text(x_calls=["CC"] * 78 + ["CT", "ID"], y_calls=["AA"] * 9 + ["00"])))}
         one_x = {rsid: (row["chrom"], row["genotype"]) for rsid, row in one_x_rows.items()}
         self.assertEqual(one_x["rsx0"], ("X", "C"))
         # A heterozygous call in a one-X file keeps its text and is flagged to be stored as a no-call.
-        self.assertEqual(one_x["rsx39"], ("X", "CT"))
-        self.assertTrue(one_x_rows["rsx39"][ONE_COPY_DISCORDANT_CALL_ROW_FLAG])
+        self.assertEqual(one_x["rsx78"], ("X", "CT"))
+        self.assertTrue(one_x_rows["rsx78"][ONE_COPY_DISCORDANT_CALL_ROW_FLAG])
         self.assertNotIn(ONE_COPY_DISCORDANT_CALL_ROW_FLAG, one_x_rows["rsx0"])
+        # A heterozygous indel call is not SNP evidence: it stays as written and unsupported.
+        self.assertEqual(one_x["rsx79"], ("X", "ID"))
+        self.assertNotIn(ONE_COPY_DISCORDANT_CALL_ROW_FLAG, one_x_rows["rsx79"])
         self.assertEqual(one_x["rsy0"], ("Y", "A"))
         self.assertEqual(one_x["rsy9"], ("Y", "00"))
         self.assertEqual(one_x["rspar"], ("X", "CC"))  # Pseudoautosomal: two copies in everyone.

@@ -116,8 +116,8 @@ def _iter_ancestrydna_rows(handle: TextIO) -> Iterator[JsonObject]:
     Y and MT always have one copy. X outside the pseudoautosomal regions has one copy only in
     a person with one X, which the export does not state, so those rows wait until the whole
     file shows it: almost no heterozygous X calls and a called Y, as the snps library decides.
-    In such a file a heterozygous X call is a genotyping error with no single allele to choose,
-    so it is flagged to be stored as a no-call.
+    In such a file a heterozygous single-base X call is a genotyping error with no single allele
+    to choose, so it is flagged to be stored as a no-call.
     """
     single_x_rows: list[JsonObject] = []
     called_x_count = heterozygous_x_count = 0
@@ -164,11 +164,12 @@ def _iter_ancestrydna_rows(handle: TextIO) -> Iterator[JsonObject]:
     )
     for row in single_x_rows:
         genotype = row["genotype"]
-        is_heterozygous_call = (classify_array_genotype(genotype).status == "called"
-                                and len(set(genotype)) == 2)
+        # Only single-base calls: an indel call is never SNP evidence and stays unsupported.
+        is_heterozygous_snp_call = (classify_array_genotype(genotype).snp_eligible
+                                    and len(set(genotype)) == 2)
         if not has_one_x:
             yield row
-        elif is_heterozygous_call:
+        elif is_heterozygous_snp_call:
             yield {**row, ONE_COPY_DISCORDANT_CALL_ROW_FLAG: True}
         else:
             yield _one_copy_call(row)
